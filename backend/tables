@@ -15,3 +15,6 @@ CREATE TABLE messages (
     created_at TIMESTAMPTZ DEFAULT NOW(),
     is_deleted BOOLEAN DEFAULT FALSE
 );
+
+
+CREATE INDEX messages_created_at_idx ON messages (created_at DESC);

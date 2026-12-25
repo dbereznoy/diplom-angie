@@ -1,5 +1,6 @@
 # Глобальные зоны для ограничений
 limit_conn_zone $binary_remote_addr zone=conn_per_ip:10m;
+limit_conn_zone $binary_remote_addr zone=ws_conn_per_ip:10m;  # Отдельно, чтобы открытые WS не занимали лимит API
 limit_req_zone $binary_remote_addr zone=req_per_ip:10m rate=10r/s;
 limit_req_zone $binary_remote_addr zone=ws_req_ip:10m rate=30r/s;
 
@@ -7,6 +8,7 @@ upstream chat-upstream {
   server backend1:3000;
   server backend2:3000;
   zone chat-upstream 256k;
+  least_conn;
   keepalive 32;
   keepalive_requests 100;
   keepalive_timeout 60s;
@@ -74,7 +76,7 @@ server {
         
         # Защита WebSocket
         limit_req zone=ws_req_ip burst=40 nodelay;
-        limit_conn conn_per_ip 10;
+        limit_conn ws_conn_per_ip 10;
         proxy_read_timeout 3600s;  # Долгий таймаут для WS
         
         # Защита от переполнения буфера
@@ -87,6 +89,8 @@ server {
     location /api {
         status_zone api_endpoint;
         proxy_pass http://chat-upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";  # Нужно для keepalive к бэкендам
         proxy_set_header Host $host;
         proxy_set_header Cookie $http_cookie;
         proxy_set_header X-Real-IP $remote_addr;
@@ -95,16 +99,13 @@ server {
         # Строгие лимиты для API
         limit_req zone=req_per_ip burst=5 nodelay;
         limit_conn conn_per_ip 3;
-        
-        # Кеширование ошибок
-        proxy_cache_methods POST;
-        proxy_cache_valid 200 10s;
-        proxy_cache_valid 429 1m;
     }
 
     ### Health-check (без ограничений) ###
     location /api/health {
         proxy_pass http://chat-upstream;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
         access_log off;
     }
 }

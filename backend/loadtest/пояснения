@@ -9,8 +9,8 @@ import ws from 'k6/ws';
 import { Trend, Rate, Counter } from 'k6/metrics';
 
 // Конфигурация
-const BASE_URL = 'https://chat.zeleziaka.ru';
-const WS_URL = 'wss://chat.zeleziaka.ru/ws';
+const BASE_URL = __ENV.BASE_URL || 'http://localhost:8080';
+const WS_URL = `${BASE_URL.replace(/^http/, 'ws')}/ws`;
 const USERNAME = `user_${__VU}_${Date.now()}`;
 const PASSWORD = 'test_password';
 
@@ -45,7 +45,7 @@ export const options = {
       iterations: 10,
       maxDuration: '5m',
       exec: 'wsConnectionTest',
-      startTime: '30s', // Начинаем после теста авторизации
+      startTime: '30s', // Начинаем на плато теста авторизации
     },
     
     // Комплексная нагрузка (имитация реального использования)
@@ -54,7 +54,7 @@ export const options = {
       vus: 200,
       duration: '5m',
       exec: 'fullLoadTest',
-      startTime: '2m', // Начинаем после других тестов
+      startTime: '2m', // Начинаем после теста авторизации
     },
     
     // Тест на предельную нагрузку
@@ -78,275 +78,142 @@ export const options = {
   },
 };
 
+// Вспомогательные функции
+
+const JSON_HEADERS = { headers: { 'Content-Type': 'application/json' } };
+let registered = false; // своё значение у каждого VU
+
+// Rate считает долю, поэтому записываем и успехи, и ошибки
+function record(ok) {
+  errorRate.add(!ok);
+  successRate.add(ok);
+  return ok;
+}
+
+function register(username) {
+  const res = http.post(`${BASE_URL}/api/register`, JSON.stringify({ username, password: PASSWORD }), JSON_HEADERS);
+  const ok = record(check(res, { 'register success': (r) => r.status === 201 }));
+  if (ok) registerTrend.add(res.timings.duration);
+  return ok;
+}
+
+function login(username) {
+  const res = http.post(`${BASE_URL}/api/login`, JSON.stringify({ username, password: PASSWORD }), JSON_HEADERS);
+  const ok = record(check(res, {
+    'login success': (r) => r.status === 200,
+    'got cookies': (r) => Boolean(r.cookies.accessToken && r.cookies.refreshToken),
+  }));
+  if (!ok) return null;
+
+  loginTrend.add(res.timings.duration);
+  return `accessToken=${res.cookies.accessToken[0].value}; refreshToken=${res.cookies.refreshToken[0].value}`;
+}
+
+// Каждый VU один раз регистрирует своего пользователя, затем только входит
+function ensureLogin() {
+  if (!registered) registered = register(USERNAME);
+  return registered ? login(USERNAME) : null;
+}
+
+// Открывает соединение и вызывает onOpen(socket, send)
+function chatSession(cookie, onOpen) {
+  const start = Date.now();
+  const pending = {}; // текст сообщения -> время отправки
+  let seq = 0;
+
+  const response = ws.connect(WS_URL, { headers: { Cookie: cookie } }, (socket) => {
+    const send = (text) => {
+      const message = `${text} #${Date.now()}-${seq++} from ${USERNAME}`;
+      pending[message] = Date.now();
+      socket.send(JSON.stringify({ type: 'chat', message }));
+      messagesSent.add(1);
+    };
+
+    socket.on('open', () => {
+      wsConnectTrend.add(Date.now() - start);
+      onOpen(socket, send);
+    });
+
+    // Сервер рассылает сообщение всем, включая отправителя
+    socket.on('message', (data) => {
+      const msg = JSON.parse(data);
+      if (msg.type === 'chat' && pending[msg.message]) {
+        messageTrend.add(Date.now() - pending[msg.message]);
+        delete pending[msg.message];
+      }
+    });
+
+    socket.on('error', (e) => {
+      console.error('WebSocket error:', e.error());
+      record(false);
+    });
+  });
+
+  record(check(response, { 'ws connection established': (r) => r && r.status === 101 }));
+}
+
 // Функции для тестирования
 
-// Тест регистрации и логина
+// Тест регистрации и логина: на каждой итерации новый пользователь
 export function authTest() {
-  // Регистрация
-  let registerRes = http.post(`${BASE_URL}/api/register`, JSON.stringify({
-    username: USERNAME,
-    password: PASSWORD,
-  }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  
-  check(registerRes, {
-    'register success': (r) => r.status === 201,
-  }) || errorRate.add(1);
-  
-  if (registerRes.status === 201) {
-    registerTrend.add(registerRes.timings.duration);
-    successRate.add(1);
-  } else {
-    errorRate.add(1);
-  }
-  
-  // Логин
-  let loginRes = http.post(`${BASE_URL}/api/login`, JSON.stringify({
-    username: USERNAME,
-    password: PASSWORD,
-  }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  
-  check(loginRes, {
-    'login success': (r) => r.status === 200,
-    'got cookies': (r) => r.cookies.accessToken && r.cookies.refreshToken,
-  }) || errorRate.add(1);
-  
-  if (loginRes.status === 200) {
-    loginTrend.add(loginRes.timings.duration);
-    successRate.add(1);
-  } else {
-    errorRate.add(1);
-  }
-  
+  const username = `${USERNAME}_${__ITER}`;
+  if (register(username)) login(username);
   sleep(1);
 }
 
 // Тест WebSocket соединений
 export function wsConnectionTest() {
-  // Сначала логинимся, чтобы получить токен
-  let loginRes = http.post(`${BASE_URL}/api/login`, JSON.stringify({
-    username: USERNAME,
-    password: PASSWORD,
-  }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  
-  if (loginRes.status !== 200) {
-    errorRate.add(1);
+  const cookie = ensureLogin();
+  if (!cookie) {
+    sleep(1);
     return;
   }
-  
-  const cookies = {
-    accessToken: loginRes.cookies.accessToken[0].value,
-    refreshToken: loginRes.cookies.refreshToken[0].value,
-  };
-  
-  // Устанавливаем WebSocket соединение
-  const start = Date.now();
-  const response = ws.connect(WS_URL, {
-    headers: {
-      Cookie: `accessToken=${cookies.accessToken}; refreshToken=${cookies.refreshToken}`,
-    },
-  }, (socket) => {
-    socket.on('open', () => {
-      wsConnectTrend.add(Date.now() - start);
-      successRate.add(1);
-      
-      // Отправляем тестовое сообщение
-      const message = {
-        type: 'chat',
-        message: `Hello from ${USERNAME}`,
-      };
-      
-      const sendStart = Date.now();
-      socket.send(JSON.stringify(message));
-      messagesSent.add(1);
-      
-      // Ожидаем ответ (в реальном чате это будет broadcast от сервера)
-      socket.on('message', (data) => {
-        try {
-          const msg = JSON.parse(data);
-          if (msg.type === 'chat' && msg.from === USERNAME) {
-            messageTrend.add(Date.now() - sendStart);
-          }
-        } catch (e) {
-          console.error('Error parsing message:', e);
-        }
-      });
-    });
-    
-    socket.on('close', () => {
-      // console.log('WebSocket disconnected');
-    });
-    
-    socket.on('error', (e) => {
-      console.error('WebSocket error:', e);
-      errorRate.add(1);
-    });
-    
-    // Держим соединение открытым некоторое время
-    sleep(Math.random() * 10 + 5);
+
+  chatSession(cookie, (socket, send) => {
+    send('Hello');
+    // Держим соединение открытым 5-15 секунд
+    socket.setTimeout(() => socket.close(), Math.random() * 10000 + 5000);
   });
-  
-  check(response, {
-    'ws connection established': (r) => r && r.status === 101,
-  }) || errorRate.add(1);
 }
 
 // Комплексная нагрузка (имитация реального использования)
 export function fullLoadTest() {
-  // Логинимся
-  let loginRes = http.post(`${BASE_URL}/api/login`, JSON.stringify({
-    username: USERNAME,
-    password: PASSWORD,
-  }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  
-  if (loginRes.status !== 200) {
-    errorRate.add(1);
+  const cookie = ensureLogin();
+  if (!cookie) {
+    sleep(1);
     return;
   }
-  
-  const cookies = {
-    accessToken: loginRes.cookies.accessToken[0].value,
-    refreshToken: loginRes.cookies.refreshToken[0].value,
-  };
-  
-  // Устанавливаем WebSocket соединение
-  const response = ws.connect(WS_URL, {
-    headers: {
-      Cookie: `accessToken=${cookies.accessToken}; refreshToken=${cookies.refreshToken}`,
-    },
-  }, (socket) => {
-    socket.on('open', () => {
-      successRate.add(1);
-      
-      // Периодически отправляем сообщения
-      const interval = setInterval(() => {
-        const message = {
-          type: 'chat',
-          message: `Message ${Math.floor(Math.random() * 1000)} from ${USERNAME}`,
-        };
-        
-        const sendStart = Date.now();
-        socket.send(JSON.stringify(message));
-        messagesSent.add(1);
-        
-        // Ожидаем ответ
-        const handler = (data) => {
-          try {
-            const msg = JSON.parse(data);
-            if (msg.type === 'chat' && msg.message.includes(USERNAME)) {
-              messageTrend.add(Date.now() - sendStart);
-              socket.off('message', handler);
-            }
-          } catch (e) {
-            console.error('Error parsing message:', e);
-            socket.off('message', handler);
-          }
-        };
-        
-        socket.on('message', handler);
-      }, Math.random() * 5000 + 1000); // От 1 до 6 секунд между сообщениями
-      
-      // Закрываем соединение через случайное время
-      setTimeout(() => {
-        clearInterval(interval);
-        socket.close();
-      }, Math.random() * 120000 + 30000); // От 30 до 150 секунд
-    });
-    
-    socket.on('error', (e) => {
-      console.error('WebSocket error:', e);
-      errorRate.add(1);
-    });
+
+  chatSession(cookie, (socket, send) => {
+    // От 1 до 6 секунд между сообщениями
+    socket.setInterval(() => send('Message'), Math.random() * 5000 + 1000);
+    // Закрываем соединение через 30-150 секунд
+    socket.setTimeout(() => socket.close(), Math.random() * 120000 + 30000);
   });
-  
-  check(response, {
-    'ws connection established': (r) => r && r.status === 101,
-  }) || errorRate.add(1);
-  
+
   sleep(Math.random() * 5 + 1);
 }
 
-// Тест на предельную нагрузку
+// Тест на предельную нагрузку: 10 сообщений подряд с минимальной задержкой
 export function stressTest() {
-  // В стресс-тесте мы просто создаем много соединений и отправляем сообщения
-  
-  // Логинимся
-  let loginRes = http.post(`${BASE_URL}/api/login`, JSON.stringify({
-    username: USERNAME,
-    password: PASSWORD,
-  }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  
-  if (loginRes.status !== 200) {
-    errorRate.add(1);
+  const cookie = ensureLogin();
+  if (!cookie) {
+    sleep(1);
     return;
   }
-  
-  const cookies = {
-    accessToken: loginRes.cookies.accessToken[0].value,
-    refreshToken: loginRes.cookies.refreshToken[0].value,
-  };
-  
-  // Устанавливаем WebSocket соединение
-  const response = ws.connect(WS_URL, {
-    headers: {
-      Cookie: `accessToken=${cookies.accessToken}; refreshToken=${cookies.refreshToken}`,
-    },
-  }, (socket) => {
-    socket.on('open', () => {
-      successRate.add(1);
-      
-      // Отправляем 10 сообщений подряд с минимальной задержкой
-      for (let i = 0; i < 10; i++) {
-        const message = {
-          type: 'chat',
-          message: `Stress message ${i} from ${USERNAME}`,
-        };
-        
-        const sendStart = Date.now();
-        socket.send(JSON.stringify(message));
-        messagesSent.add(1);
-        
-        // Ожидаем ответ
-        const handler = (data) => {
-          try {
-            const msg = JSON.parse(data);
-            if (msg.type === 'chat' && msg.message.includes(USERNAME)) {
-              messageTrend.add(Date.now() - sendStart);
-              socket.off('message', handler);
-            }
-          } catch (e) {
-            console.error('Error parsing message:', e);
-            socket.off('message', handler);
-          }
-        };
-        
-        socket.on('message', handler);
-        sleep(0.1);
+
+  chatSession(cookie, (socket, send) => {
+    let sent = 0;
+    socket.setInterval(() => {
+      if (sent < 10) {
+        send('Stress message');
+        sent++;
       }
-      
-      // Закрываем соединение
-      socket.close();
-    });
-    
-    socket.on('error', (e) => {
-      console.error('WebSocket error:', e);
-      errorRate.add(1);
-    });
+    }, 100);
+    // Секунда на отправку и ещё две на доставку
+    socket.setTimeout(() => socket.close(), 3000);
   });
-  
-  check(response, {
-    'ws connection established': (r) => r && r.status === 101,
-  }) || errorRate.add(1);
-  
+
   sleep(Math.random() * 2 + 0.5);
 }
 ```
@@ -379,6 +246,10 @@ export function stressTest() {
    - Мониторинг времени отклика при увеличении нагрузки
 
 ## Рекомендации по выполнению тестирования
+
+> Angie ограничивает запросы и соединения с одного IP (10 r/s, 3 соединения API, 10 WebSocket).
+> При запуске k6 с одной машины тест упрётся в эти лимиты. Чтобы измерить саму систему,
+> запускайте его на тестовом стенде с поднятыми лимитами или с нескольких адресов.
 
 1. Начните с малого количества пользователей и постепенно увеличивайте нагрузку.
 2. Мониторьте серверные метрики во время тестирования:

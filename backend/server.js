@@ -6,12 +6,17 @@ const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
 const url = require('url');
 const cookie = require('cookie');
+// В cookie 2.x функция parse переименована в parseCookie
+const parseCookie = cookie.parseCookie || cookie.parse;
 const { createClient } = require('redis');
 
 // Конфигурация
 const PORT = process.env.PORT || 3000;
-const JWT_ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || 'your-access-secret-key';
-const JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'your-refresh-secret-key';
+const { JWT_ACCESS_SECRET, JWT_REFRESH_SECRET } = process.env;
+if (!JWT_ACCESS_SECRET || !JWT_REFRESH_SECRET) {
+  console.error('JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must be set');
+  process.exit(1);
+}
 const ACCESS_TOKEN_EXPIRES_IN = '15m';
 const REFRESH_TOKEN_EXPIRES_IN = '7d';
 
@@ -23,6 +28,9 @@ const pool = new Pool({
   password: process.env.DB_PASSWORD || 'your_strong_password',
   port: process.env.DB_PORT || 5432,
 });
+
+// Без обработчика обрыв простаивающего соединения с БД завершает процесс
+pool.on('error', (err) => console.error('PostgreSQL pool error:', err));
 
 // Подключение к Redis
 const redisOptions = {
@@ -90,6 +98,8 @@ const server = http.createServer(async (req, res) => {
       await handleRegister(req, res);
     } else if (pathname === '/api/refresh' && req.method === 'POST') {
       await handleRefreshToken(req, res);
+    } else if (pathname === '/api/logout' && req.method === 'POST') {
+      handleLogout(req, res);
     } else if (pathname === '/api/messages' && req.method === 'GET') {
       await handleGetMessages(req, res);
     } else if (pathname === '/api/health' && req.method === 'GET') {
@@ -104,7 +114,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 // WebSocket сервер
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({ server, maxPayload: 32 * 1024 });
 const clients = new Map();
 
 // Инициализация Redis
@@ -140,100 +150,130 @@ async function initializeRedis() {
   }
 }
 
-wss.on('connection', async (ws, req) => {
-  const cookies = cookie.parse(req.headers.cookie || '');
-  const token = cookies.accessToken;
+function getUserFromRequest(req) {
+  const { accessToken } = parseCookie(req.headers.cookie || '');
+  return accessToken ? jwt.verify(accessToken, JWT_ACCESS_SECRET) : null;
+}
 
-  if (!token) {
-    ws.close(4001, 'No token provided');
+async function publish(data) {
+  try {
+    await redisPublisher.publish('chat_messages', JSON.stringify(data));
+  } catch (err) {
+    console.error('Redis publish error:', err);
+  }
+}
+
+function publishSystem(message) {
+  return publish({
+    type: 'system',
+    message,
+    timestamp: new Date().toISOString(),
+    serverId: process.pid
+  });
+}
+
+async function handleChatMessage(user, data) {
+  try {
+    const msg = JSON.parse(data);
+    if (msg.type !== 'chat' || typeof msg.message !== 'string') return;
+
+    const text = msg.message.trim();
+    if (!text) return;
+
+    // Сохраняем сообщение в БД
+    const { rows } = await pool.query(
+      'INSERT INTO messages (user_id, text) VALUES ($1, $2) RETURNING id, created_at',
+      [user.id, text]
+    );
+
+    // Отправляем сообщение всем бэкендам через Redis
+    await publish({
+      type: 'chat',
+      id: rows[0].id,
+      from: user.username,
+      message: text,
+      timestamp: rows[0].created_at.toISOString(),
+      serverId: process.pid
+    });
+  } catch (e) {
+    console.error('Message error:', e);
+  }
+}
+
+wss.on('connection', async (ws, req) => {
+  // Обработчики ставим до первого await: иначе теряются сообщения и событие close,
+  // пришедшие во время запросов к БД, а ошибка сокета без обработчика роняет процесс
+  let resolveUser;
+  const userReady = new Promise(resolve => { resolveUser = resolve; });
+
+  ws.on('error', (err) => console.error('WS client error:', err.message));
+
+  ws.on('message', async (data) => {
+    const user = await userReady;
+    if (user) await handleChatMessage(user, data);
+  });
+
+  ws.on('close', async () => {
+    const client = clients.get(ws);
+    if (!client) return;
+    clients.delete(ws);
+    if (client.joined) await publishSystem(`${client.username} left the chat`);
+  });
+
+  let decoded = null;
+  try {
+    decoded = getUserFromRequest(req);
+  } catch (err) {
+    // Токен просрочен или подделан
+  }
+  if (!decoded) {
+    resolveUser(null);
+    ws.close(4001, 'Invalid token');
     return;
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_ACCESS_SECRET);
     const { rows } = await pool.query('SELECT id, username FROM users WHERE id = $1', [decoded.userId]);
 
     if (rows.length === 0) {
+      resolveUser(null);
       ws.close(4001, 'User not found');
+      return;
+    }
+    if (ws.readyState !== WebSocket.OPEN) {
+      resolveUser(null);
       return;
     }
 
     const user = rows[0];
-    clients.set(ws, { userId: user.id, username: user.username });
+    // Пока история не отправлена, новые сообщения копятся в queue
+    const client = { userId: user.id, username: user.username, queue: [], joined: false };
+    clients.set(ws, client);
+
+    // Отправляем историю сообщений
+    const messages = await getRecentMessages();
+    if (ws.readyState !== WebSocket.OPEN) {
+      resolveUser(null);
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'history', messages }));
+
+    const sentIds = new Set(messages.map(m => m.id));
+    client.queue
+      .filter(m => m.type !== 'chat' || !sentIds.has(m.id))
+      .forEach(m => ws.send(JSON.stringify(m)));
+    client.queue = null;
+    client.joined = true;
 
     console.log(`User connected: ${user.username}`);
 
-    // Отправляем историю сообщений
-    const { rows: messages } = await pool.query(
-      `SELECT m.id, m.text, m.created_at, u.username
-       FROM messages m JOIN users u ON m.user_id = u.id
-       ORDER BY m.created_at DESC LIMIT 50`
-    );
-
-    ws.send(JSON.stringify({
-      type: 'history',
-      messages: messages.reverse()
-    }));
-
     // Оповещаем других пользователей о новом подключении через Redis
-    const systemMessage = {
-      type: 'system',
-      message: `${user.username} joined the chat`,
-      timestamp: new Date().toISOString(),
-      serverId: process.pid
-    };
-
-    await redisPublisher.publish('chat_messages', JSON.stringify(systemMessage));
-    console.log('Published join message to Redis');
-
-    ws.on('message', async (data) => {
-      try {
-        const msg = JSON.parse(data);
-        if (msg.type === 'chat' && msg.message.trim()) {
-          // Сохраняем сообщение в БД
-          const { rows } = await pool.query(
-            'INSERT INTO messages (user_id, text) VALUES ($1, $2) RETURNING id, created_at',
-            [user.id, msg.message.trim()]
-          );
-
-          // Отправляем сообщение через Redis
-          const chatMessage = {
-            type: 'chat',
-            from: user.username,
-            message: msg.message,
-            timestamp: rows[0].created_at.toISOString(),
-            serverId: process.pid
-          };
-
-          await redisPublisher.publish('chat_messages', JSON.stringify(chatMessage));
-          console.log('Published chat message to Redis');
-        }
-      } catch (e) {
-        console.error('Message error:', e);
-      }
-    });
-
-    ws.on('close', async () => {
-      if (clients.has(ws)) {
-        const { username } = clients.get(ws);
-        clients.delete(ws);
-
-        // Оповещаем о выходе пользователя через Redis
-        const systemMessage = {
-          type: 'system',
-          message: `${username} left the chat`,
-          timestamp: new Date().toISOString(),
-          serverId: process.pid
-        };
-
-        await redisPublisher.publish('chat_messages', JSON.stringify(systemMessage));
-        console.log('Published leave message to Redis');
-      }
-    });
-
+    await publishSystem(`${user.username} joined the chat`);
+    resolveUser(user);
   } catch (err) {
     console.error('WS connection error:', err);
-    ws.close(4001, 'Invalid token');
+    resolveUser(null);
+    ws.close(1011, 'Internal error');
   }
 });
 
@@ -251,7 +291,7 @@ async function handleLogin(req, res) {
 
       const { rows } = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
 
-      if (rows.length === 0 || !bcrypt.compareSync(password, rows[0].password_hash)) {
+      if (rows.length === 0 || !(await bcrypt.compare(password, rows[0].password_hash))) {
         return sendResponse(res, 401, { error: 'Invalid credentials' });
       }
 
@@ -280,8 +320,11 @@ async function handleRegister(req, res) {
       if (!username || !password) {
         return sendResponse(res, 400, { error: 'Username and password required' });
       }
+      if (username.length > 50) {
+        return sendResponse(res, 400, { error: 'Username is too long (max 50)' });
+      }
 
-      const hashedPassword = bcrypt.hashSync(password, 10);
+      const hashedPassword = await bcrypt.hash(password, 10);
       const { rows } = await pool.query(
         'INSERT INTO users (username, password_hash) VALUES ($1, $2) RETURNING id, username',
         [username, hashedPassword]
@@ -308,7 +351,7 @@ async function handleRegister(req, res) {
 }
 
 async function handleRefreshToken(req, res) {
-  const cookies = cookie.parse(req.headers.cookie || '');
+  const cookies = parseCookie(req.headers.cookie || '');
   const refreshToken = cookies.refreshToken;
 
   if (!refreshToken) {
@@ -334,22 +377,44 @@ async function handleRefreshToken(req, res) {
       `accessToken=${newAccessToken}; HttpOnly; Path=/; Max-Age=900; SameSite=Lax; Secure`
     );
 
-    sendResponse(res, 200, { accessToken: newAccessToken });
+    sendResponse(res, 200, { userId: user.id, username: user.username });
 
   } catch (err) {
     sendResponse(res, 401, { error: 'Invalid refresh token' });
   }
 }
 
-async function handleGetMessages(req, res) {
-  try {
-    const { rows } = await pool.query(
-      `SELECT m.id, m.text, m.created_at, u.username
-       FROM messages m JOIN users u ON m.user_id = u.id
-       ORDER BY m.created_at DESC LIMIT 50`
-    );
+// Cookie с токенами HttpOnly, поэтому удалить их может только сервер
+function handleLogout(req, res) {
+  res.setHeader('Set-Cookie', [
+    'accessToken=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax; Secure',
+    'refreshToken=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax; Secure'
+  ]);
+  sendResponse(res, 200, { ok: true });
+}
 
-    sendResponse(res, 200, { messages: rows.reverse() });
+async function getRecentMessages() {
+  const { rows } = await pool.query(
+    `SELECT m.id, m.text, m.created_at, u.username
+     FROM messages m JOIN users u ON m.user_id = u.id
+     ORDER BY m.created_at DESC LIMIT 50`
+  );
+  return rows.reverse();
+}
+
+async function handleGetMessages(req, res) {
+  let user = null;
+  try {
+    user = getUserFromRequest(req);
+  } catch (err) {
+    // Токен просрочен или подделан
+  }
+  if (!user) {
+    return sendResponse(res, 401, { error: 'Unauthorized' });
+  }
+
+  try {
+    sendResponse(res, 200, { messages: await getRecentMessages() });
   } catch (error) {
     console.error('Get messages error:', error);
     sendResponse(res, 500, { error: 'Failed to get messages' });
@@ -433,10 +498,12 @@ function sendResponse(res, statusCode, data) {
   res.end(JSON.stringify(data));
 }
 
-function broadcastLocally(data, excludeWs = null) {
+function broadcastLocally(data) {
   const message = JSON.stringify(data);
-  clients.forEach((_, ws) => {
-    if (ws !== excludeWs && ws.readyState === WebSocket.OPEN) {
+  clients.forEach((client, ws) => {
+    if (client.queue) {
+      client.queue.push(data);
+    } else if (ws.readyState === WebSocket.OPEN) {
       ws.send(message);
     }
   });
@@ -464,10 +531,20 @@ async function startServer() {
 startServer();
 
 // Обработка завершения работы
-process.on('SIGINT', async () => {
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log('Shutting down gracefully...');
 
   try {
+    // Сначала закрываем клиентов, иначе server.close() не завершится
+    const closed = new Promise(resolve => server.close(resolve));
+    clients.clear();
+    wss.clients.forEach(ws => ws.terminate());
+    server.closeIdleConnections();
+    await closed;
+
     await Promise.all([
       redisClient.quit(),
       redisPublisher.quit(),
@@ -475,12 +552,13 @@ process.on('SIGINT', async () => {
       pool.end()
     ]);
 
-    server.close(() => {
-      console.log('Server closed');
-      process.exit(0);
-    });
+    console.log('Server closed');
+    process.exit(0);
   } catch (err) {
     console.error('Error during shutdown:', err);
     process.exit(1);
   }
-});
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
