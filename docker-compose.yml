@@ -1,0 +1,109 @@
+name: chat
+
+x-backend: &backend
+  build: ./backend
+  image: chat-backend
+  restart: unless-stopped
+  environment:
+    PORT: 3000
+    JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?заполните в .env}
+    JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?заполните в .env}
+    DB_HOST: postgres
+    DB_PORT: 5432
+    DB_USER: ${DB_USER:-chat_admin}
+    DB_NAME: ${DB_NAME:-chat_app}
+    DB_PASSWORD: ${DB_PASSWORD:?заполните в .env}
+    REDIS_HOST: redis
+    REDIS_PORT: 6379
+    REDIS_PASSWORD: ${REDIS_PASSWORD:?заполните в .env}
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+    interval: 5s
+    timeout: 5s
+    retries: 10
+
+services:
+  angie:
+    image: docker.angie.software/angie:1.12.7-minimal
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    volumes:
+      - ./frontend/angie.conf:/etc/angie/angie.conf:ro
+      - ./docker/angie/chat.conf:/etc/angie/http.d/default.conf:ro
+      - ./index.html:/var/www/chat/static/index.html:ro
+    depends_on:
+      backend1:
+        condition: service_healthy
+      backend2:
+        condition: service_healthy
+
+  backend1:
+    <<: *backend
+
+  backend2:
+    <<: *backend
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-chat_admin}
+      POSTGRES_DB: ${DB_NAME:-chat_app}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?заполните в .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Выполняется один раз, при создании пустой базы
+      - ./backend/tables:/docker-entrypoint-initdb.d/01-tables.sql:ro
+    healthcheck:
+      # -h: временный сервер, который работает во время инициализации, не слушает TCP
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    # Redis только пересылает сообщения, поэтому на диск ничего не сохраняем
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?заполните в .env}", "--save", ""]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ./docker/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - angie
+
+  # Запуск: docker compose --profile loadtest run --rm k6
+  k6:
+    image: grafana/k6:latest
+    profiles: [loadtest]
+    command: ["run", "/scripts/complex.js"]
+    environment:
+      # Порт 8081 без лимитов на IP, доступен только внутри сети Compose
+      BASE_URL: http://angie:8081
+    volumes:
+      - ./backend/loadtest/complex.js:/scripts/complex.js:ro
+    depends_on:
+      - angie
+
+volumes:
+  postgres-data:
+  prometheus-data:

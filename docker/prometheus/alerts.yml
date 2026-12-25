@@ -1,0 +1,24 @@
+groups:
+  - name: chat
+    rules:
+      - alert: AngieDown
+        expr: up{job="angie"} == 0
+        for: 30s
+        annotations:
+          summary: Angie не отвечает, чат недоступен
+
+      # Состояния: 1 - up, 2 - down, 3 - unavailable, 4 - recovering, 7 - draining, 8 - busy.
+      # Проверка пассивная: Angie замечает сбой, когда направляет на бэкенд запрос.
+      - alert: BackendUnavailable
+        expr: angie_http_upstreams_peers_state{upstream="chat-upstream"} == 3
+        keep_firing_for: 1m
+        annotations:
+          summary: "Бэкенд {{ $labels.peer }} не отвечает, нагрузку держит второй"
+
+      - alert: HighErrorRate
+        expr: >
+          sum(rate(angie_http_server_zones_responses{zone="chat",code=~"5.."}[1m]))
+          / sum(rate(angie_http_server_zones_responses{zone="chat"}[1m])) > 0.05
+        for: 1m
+        annotations:
+          summary: Больше 5% ответов чата с кодом 5xx
